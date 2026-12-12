@@ -1,6 +1,9 @@
 import Crypto
 import Foundation
 import FoundationXML
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public struct S3Client: Sendable {
     private let configuration: S3Configuration
@@ -12,26 +15,76 @@ public struct S3Client: Sendable {
     }
 
     public func listObjects(prefix: String = "") async throws -> [S3Object] {
-        let response = try await request(query: [("list-type", "2"), ("prefix", prefix)])
-        let parser = ObjectListParser()
-        let xmlParser = XMLParser(data: response)
-        xmlParser.delegate = parser
-        guard xmlParser.parse() else {
-            throw S3Error.invalidResponse
+        var objects: [S3Object] = []
+        var continuationToken: String?
+        var seenTokens = Set<String>()
+
+        repeat {
+            var query = [("list-type", "2"), ("prefix", prefix)]
+            if let continuationToken {
+                query.append(("continuation-token", continuationToken))
+            }
+            let response = try await data(for: signedRequest(query: query))
+            let parser = ObjectListParser()
+            let xmlParser = XMLParser(data: response)
+            xmlParser.delegate = parser
+            guard xmlParser.parse() else {
+                throw S3Error.invalidResponse
+            }
+            objects.append(contentsOf: parser.objects)
+            guard parser.isTruncated else { break }
+            guard let nextToken = parser.continuationToken,
+                  !nextToken.isEmpty,
+                  seenTokens.insert(nextToken).inserted else {
+                throw S3Error.invalidResponse
+            }
+            continuationToken = nextToken
         }
-        return parser.objects
+        while true
+        return objects
     }
 
     @discardableResult
     public func download(_ object: S3Object, to directory: URL) async throws -> URL {
         let destination = try Self.destination(for: object.key, in: directory)
-        let response = try await request(objectKey: object.key)
+        try Self.rejectSymlinkComponents(for: destination, under: directory)
+        let request = try signedRequest(objectKey: object.key)
+        let (temporaryURL, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw S3Error.invalidResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            let handle = try FileHandle(forReadingFrom: temporaryURL)
+            let detailData = (try? handle.read(upToCount: 512)) ?? nil
+            try? handle.close()
+            let detail = detailData.flatMap { String(data: $0, encoding: .utf8) } ?? "Unexpected response"
+            throw S3Error.httpStatus(httpResponse.statusCode, detail)
+        }
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try response.write(to: destination, options: .atomic)
+        try Self.rejectSymlinkComponents(for: destination, under: directory)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporaryURL)
+        } else {
+            try FileManager.default.moveItem(at: temporaryURL, to: destination)
+        }
         return destination
+    }
+
+    static func rejectSymlinkComponents(for destination: URL, under directory: URL) throws {
+        let root = directory.standardizedFileURL
+        let relativePath = destination.path.dropFirst(root.path.count + 1)
+        var current = root
+        for component in relativePath.split(separator: "/") {
+            current.appendPathComponent(String(component))
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: current.path),
+               attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                throw S3Error.invalidObjectKey
+            }
+        }
     }
 
     static func encodedPath(_ path: String) -> String {
@@ -41,11 +94,14 @@ public struct S3Client: Sendable {
     }
 
     static func canonicalQuery(_ items: [(String, String)]) -> String {
-        items
-            .map { (encodeComponent($0.0), encodeComponent($0.1)) }
-            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
-            .map { "\($0.0)=\($0.1)" }
-            .joined(separator: "&")
+        var encodedItems: [(name: String, value: String)] = []
+        for item in items {
+            encodedItems.append((encodeComponent(item.0), encodeComponent(item.1)))
+        }
+        encodedItems.sort { left, right in
+            left.name == right.name ? left.value < right.value : left.name < right.name
+        }
+        return encodedItems.map { $0.name + "=" + $0.value }.joined(separator: "&")
     }
 
     static func destination(for key: String, in directory: URL) throws -> URL {
@@ -65,35 +121,50 @@ public struct S3Client: Sendable {
         return destination
     }
 
-    private func request(
+    private func data(for request: URLRequest) async throws -> Data {
+        let (data, response) = try await session.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw S3Error.invalidResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            let detail = String(data: data.prefix(512), encoding: .utf8) ?? "Unexpected response"
+            throw S3Error.httpStatus(httpResponse.statusCode, detail)
+        }
+        return data
+    }
+
+    private func signedRequest(
         objectKey: String? = nil,
         query: [(String, String)] = []
-    ) async throws -> Data {
-        var components = URLComponents(url: configuration.endpoint, resolvingAgainstBaseURL: false)
-        guard var urlComponents = components else {
+    ) throws -> URLRequest {
+        guard var urlComponents = URLComponents(url: configuration.endpoint, resolvingAgainstBaseURL: false) else {
             throw S3Error.invalidConfiguration
         }
 
         let bucketPath = Self.encodedPath(configuration.bucket)
         let objectPath = objectKey.map { "/" + Self.encodedPath($0) } ?? ""
-        urlComponents.percentEncodedPath =
-            urlComponents.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                .map { "/" + $0 }
-                .joined()
-                + "/" + bucketPath + objectPath
+        let basePath = urlComponents.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        urlComponents.percentEncodedPath = "/" + [basePath, bucketPath + objectPath]
+            .filter { !$0.isEmpty }
+            .joined(separator: "/")
         let canonicalQuery = Self.canonicalQuery(query)
         urlComponents.percentEncodedQuery = canonicalQuery.isEmpty ? nil : canonicalQuery
         guard let url = urlComponents.url, let host = url.host else {
             throw S3Error.invalidConfiguration
         }
+        let authority = if let port = urlComponents.port, port != 443 {
+            "\(host):\(port)"
+        } else {
+            host
+        }
 
         let now = Date()
         let timestamp = Self.timestamp(now)
         let date = String(timestamp.prefix(8))
-        let payloadHash = SHA256.hash(data: Data()).hexString
+        let payloadHash = Data(SHA256.hash(data: Data())).hexString
         let signedHeaders = "host;x-amz-content-sha256;x-amz-date"
         let canonicalHeaders =
-            "host:\(host)\n" +
+            "host:\(authority)\n" +
             "x-amz-content-sha256:\(payloadHash)\n" +
             "x-amz-date:\(timestamp)\n"
         let canonicalRequest = [
@@ -109,7 +180,7 @@ public struct S3Client: Sendable {
             "AWS4-HMAC-SHA256",
             timestamp,
             scope,
-            SHA256.hash(data: Data(canonicalRequest.utf8)).hexString
+            Data(SHA256.hash(data: Data(canonicalRequest.utf8))).hexString
         ].joined(separator: "\n")
         let signature = Self.hmac(
             key: Self.signingKey(secret: configuration.secretKey, date: date, region: configuration.region),
@@ -124,16 +195,7 @@ public struct S3Client: Sendable {
             "AWS4-HMAC-SHA256 Credential=\(configuration.accessKey)/\(scope), SignedHeaders=\(signedHeaders), Signature=\(signature)",
             forHTTPHeaderField: "Authorization"
         )
-
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw S3Error.invalidResponse
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            let detail = String(data: data.prefix(512), encoding: .utf8) ?? "Unexpected response"
-            throw S3Error.httpStatus(httpResponse.statusCode, detail)
-        }
-        return data
+        return request
     }
 
     private static func encodeComponent(_ value: String) -> String {
@@ -161,8 +223,10 @@ public struct S3Client: Sendable {
     }
 }
 
-private final class ObjectListParser: NSObject, XMLParserDelegate {
+final class ObjectListParser: NSObject, XMLParserDelegate {
     private(set) var objects: [S3Object] = []
+    private(set) var isTruncated = false
+    private(set) var continuationToken: String?
     private var element = ""
     private var key = ""
     private var size = ""
@@ -186,11 +250,12 @@ private final class ObjectListParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        guard inContents else { return }
         switch element {
-        case "Key": key += string
-        case "Size": size += string
-        case "LastModified": lastModified += string
+        case "Key" where inContents: key += string
+        case "Size" where inContents: size += string
+        case "LastModified" where inContents: lastModified += string
+        case "IsTruncated": isTruncated = isTruncated || string.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+        case "NextContinuationToken": continuationToken = (continuationToken ?? "") + string
         default: break
         }
     }
@@ -202,7 +267,7 @@ private final class ObjectListParser: NSObject, XMLParserDelegate {
         qualifiedName qName: String?
     ) {
         if elementName == "Contents" {
-            if let parsedSize = Int64(size), !key.isEmpty {
+            if let parsedSize = Int64(size), !key.isEmpty, !key.hasSuffix("/") {
                 objects.append(S3Object(key: key, size: parsedSize, lastModified: lastModified))
             }
             inContents = false

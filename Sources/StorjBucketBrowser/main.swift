@@ -1,4 +1,5 @@
 #if canImport(SwiftUI)
+import Observation
 import SwiftUI
 import StorjBucketCore
 
@@ -48,7 +49,9 @@ final class BucketBrowserModel {
 
     func download(_ object: S3Object) async {
         do {
-            let endpointURL = URL(string: endpoint)!
+            guard let endpointURL = URL(string: endpoint) else {
+                throw S3Error.invalidConfiguration
+            }
             let configuration = try S3Configuration(
                 endpoint: endpointURL,
                 region: region,
@@ -78,19 +81,14 @@ struct BucketBrowserView: View {
             Form {
                 Section("S3 connection") {
                     TextField("Endpoint URL", text: $model.endpoint)
-                        .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     TextField("Region", text: $model.region)
-                        .textInputAutocapitalization(.never)
                     TextField("Bucket", text: $model.bucket)
-                        .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     TextField("Access key", text: $model.accessKey)
-                        .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     SecureField("Secret key", text: $model.secretKey)
                     TextField("Key prefix (optional)", text: $model.prefix)
-                        .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button {
                         Task { await model.refresh() }
