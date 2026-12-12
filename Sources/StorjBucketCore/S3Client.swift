@@ -232,6 +232,7 @@ final class ObjectListParser: NSObject, XMLParserDelegate {
     private var size = ""
     private var lastModified = ""
     private var inContents = false
+    private var truncatedText = ""
 
     func parser(
         _ parser: XMLParser,
@@ -254,7 +255,7 @@ final class ObjectListParser: NSObject, XMLParserDelegate {
         case "Key" where inContents: key += string
         case "Size" where inContents: size += string
         case "LastModified" where inContents: lastModified += string
-        case "IsTruncated": isTruncated = isTruncated || string.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+        case "IsTruncated": truncatedText += string
         case "NextContinuationToken": continuationToken = (continuationToken ?? "") + string
         default: break
         }
@@ -266,6 +267,10 @@ final class ObjectListParser: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
+        if elementName == "IsTruncated" {
+            isTruncated = truncatedText.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+            truncatedText = ""
+        }
         if elementName == "Contents" {
             if let parsedSize = Int64(size), !key.isEmpty, !key.hasSuffix("/") {
                 objects.append(S3Object(key: key, size: parsedSize, lastModified: lastModified))

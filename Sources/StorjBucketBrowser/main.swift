@@ -81,15 +81,17 @@ struct BucketBrowserView: View {
             Form {
                 Section("S3 connection") {
                     TextField("Endpoint URL", text: $model.endpoint)
-                        .autocorrectionDisabled()
+                        .connectionTextEntry()
                     TextField("Region", text: $model.region)
+                        .connectionTextEntry()
                     TextField("Bucket", text: $model.bucket)
-                        .autocorrectionDisabled()
+                        .connectionTextEntry()
                     TextField("Access key", text: $model.accessKey)
-                        .autocorrectionDisabled()
+                        .connectionTextEntry()
                     SecureField("Secret key", text: $model.secretKey)
+                        .connectionTextEntry()
                     TextField("Key prefix (optional)", text: $model.prefix)
-                        .autocorrectionDisabled()
+                        .connectionTextEntry()
                     Button {
                         Task { await model.refresh() }
                     } label: {
@@ -133,6 +135,18 @@ struct BucketBrowserView: View {
             }
             .navigationTitle("Storj Bucket Browser")
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func connectionTextEntry() -> some View {
+        #if os(iOS)
+        textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+        #else
+        autocorrectionDisabled()
+        #endif
     }
 }
 #else

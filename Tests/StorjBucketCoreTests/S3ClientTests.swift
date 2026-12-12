@@ -67,6 +67,17 @@ final class S3ClientTests: XCTestCase {
         XCTAssertEqual(parser.objects, [S3Object(key: "src/main.swift", size: 42, lastModified: "2026-01-01T00:00:00Z")])
     }
 
+    func testListParserAccumulatesTruncatedFlagCallbacks() {
+        let xmlParser = XMLParser(data: Data())
+        let parser = ObjectListParser()
+        parser.parser(xmlParser, didStartElement: "IsTruncated", namespaceURI: nil, qualifiedName: nil)
+        parser.parser(xmlParser, foundCharacters: "tr")
+        parser.parser(xmlParser, foundCharacters: "ue")
+        parser.parser(xmlParser, didEndElement: "IsTruncated", namespaceURI: nil, qualifiedName: nil)
+
+        XCTAssertTrue(parser.isTruncated)
+    }
+
     func testConfigurationRequiresHTTPS() {
         XCTAssertThrowsError(
             try S3Configuration(
